@@ -65,8 +65,8 @@ py -m pipx ensurepath        # once; then open a new terminal
 pipx install genomde-consent-check
 ```
 
-**Pinned version.** `pipx install genomde-consent-check==2.0.0`, or straight from
-GitHub: `pipx install git+https://github.com/okohlbacher/genomde-consent-check@v2.0.0`.
+**Pinned version.** `pipx install genomde-consent-check==2.0.1`, or straight from
+GitHub: `pipx install git+https://github.com/okohlbacher/genomde-consent-check@v2.0.1`.
 
 - **Update:** `pipx upgrade genomde-consent-check`.
 - **Uninstall:** `pipx uninstall genomde-consent-check`.
@@ -378,6 +378,10 @@ genomde-consent-deid in.json            # check only: prints "all clean" or the 
     `PractitionerRole`, `RelatedPerson` and `Person` (identifier, name,
     telecom, address, …);
   - references to these resources, including their display and identifier;
+  - the target ID of every other reference; only the type is kept
+    (`QuestionnaireResponse/replaced`, `ResearchStudy/replaced`). These IDs
+    link back to the sending system, and some sites derive them from the patient
+    ID. File-local references (`#id`) are kept;
   - all identifiers and resource IDs, wherever they recur in the file;
   - narrative text;
   - URLs that name the institution.

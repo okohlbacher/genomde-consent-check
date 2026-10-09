@@ -62,6 +62,9 @@ NEUTRAL_URL = ("hl7.org", "loinc.org", "fhir.de", "medizininfor", "snomed.info",
 _URL = re.compile(r"^https?://", re.I)
 _REF = re.compile(r"\b(%s)/([A-Za-z0-9\-.]{1,64})" % "|".join(sorted(IDENTITY_TYPES)))
 _TOP = re.compile(r"^\$\[\d+\]$")
+# Any literal reference "[base/]Type/id[/_history/v]"; group 1 is the type.
+_ANYREF = re.compile(r"^(?:.*/)?([A-Z][A-Za-z]+)/([A-Za-z0-9\-.]{1,64})"
+                     r"(?:/_history/[A-Za-z0-9\-.]{1,64})?$")
 _EMPTY_DIV = '<div xmlns="http://www.w3.org/1999/xhtml">%s</div>' % REDACT
 
 
@@ -129,6 +132,18 @@ class DeId:
             for field in ("reference", "display", "identifier"):
                 if field in node:
                     self.put(node, field, self.redact(node[field]), path, "replaced")
+
+        # 3b. every other reference (QuestionnaireResponse, ResearchStudy, ...): the
+        #     target id is a linkage key into the sending system and can embed the
+        #     patient id, so only the target type survives. "#x" is file-local.
+        ref = node.get("reference")
+        if isinstance(ref, str) and ref != REDACT and not ref.startswith("#"):
+            m = _ANYREF.match(ref)
+            if m:
+                new = "%s/%s" % (m.group(1), self.pseudonym(m.group(1), m.group(2)))
+            else:
+                new = self.pseudonym(None, ref)
+            self.put(node, "reference", new, path, "pseudonymised")
 
         # 4. narrative text can restate any of the above
         text = node.get("text")
@@ -335,8 +350,25 @@ def selftest():
     assert c["meta"]["extension"][0]["url"] == REDACT         # uk-essen.de
     assert c["meta"]["profile"][0].endswith("mii-pr-consent-einwilligung")  # MII, kept
     assert "1751643" not in json.dumps(ex)
-    assert c["extension"][0]["extension"][0]["valueReference"]["reference"].startswith("ResearchStudy/")
+    assert c["extension"][0]["extension"][0]["valueReference"]["reference"] == "ResearchStudy/replaced"
     assert not deidentify(json.loads(json.dumps(ex)))[1], "excerpt re-check not clean"
+
+    # bug report 2026-10: QuestionnaireResponse ids that differ from the Consent id
+    # but share most of the patient id survived; so did ResearchStudy ids.
+    qr = [{"resourceType": "Consent", "id": "c-77",
+           "patient": {"reference": "Patient/ANk-A57597E6B1859CF8E3D6"},
+           "sourceReference": {"reference": "QuestionnaireResponse/QRk-A57597E6B1859CF8E3D6"},
+           "extension": [{"url": "http://fhir.de/ConsentManagement/StructureDefinition/DomainReference",
+                          "extension": [{"url": "domain", "valueReference":
+                                         {"reference": "ResearchStudy/fb657232-a275-41c6-8b7e-d0338d4a9cc0"}}]}],
+           "policy": [{"uri": "urn:oid:2.16.840.1.113883.3.1937.777.24.2.2079"}]},
+          {"resourceType": "Consent", "sourceReference": {"reference": "#qr-1"}}]
+    q, q2 = deidentify(qr)[0]
+    qblob = json.dumps(q)
+    assert q["sourceReference"]["reference"] == "QuestionnaireResponse/replaced"
+    assert "A57597E6B1859CF8" not in qblob and "fb657232" not in qblob
+    assert q2["sourceReference"]["reference"] == "#qr-1"   # contained, file-local
+    assert not deidentify(json.loads(qblob))[1], "QR re-check not clean"
     print("selftest ok (%d elements de-identified, re-check clean)" % len(log))
     return 0
 
