@@ -2,7 +2,10 @@
 (XACML vs policy.uri, backdating, late signature, cross-export) and the de-identification filter.
 Run: python3 test_genomde_consent_check.py"""
 import base64, copy, json, os, tempfile
+from datetime import date
+
 from genomde_consent_check import checker as cc
+from genomde_consent_check.research_use import evaluate
 
 base = json.load(open(f"{cc.PKG}/examples/Example_MII_Consent_Einwilligung.json", encoding="utf-8"))  # 1.6f, signed = start
 rules = lambda r: {rule for s, c, rule, _ in cc.check(r) if c == "consistency"}
@@ -19,7 +22,7 @@ assert any("backdated" in x for x in rules(r))
 
 r = copy.deepcopy(base)
 r["dateTime"] = "2021-03-01"
-assert rules(r) == {"consent valid before it was signed (period.start before dateTime)"}
+assert rules(r) == {"period starts before dateTime (dateTime must be the signature date, not a merge or export date)"}
 
 a, b = copy.deepcopy(base), copy.deepcopy(base)
 assert cc.compare(a, b) == []
@@ -31,10 +34,10 @@ assert got == {"one export uses a minors' consent form, the other an adult form"
                "same policy permitted in one export and denied in the other",
                "signature dates differ between exports"}, got
 
-g = copy.deepcopy(base)  # grouping code .18 (Biomaterial) denied in one export, child .20 permitted in the other
+g = copy.deepcopy(base)  # module code .18 (Biomaterial) denied in one export, child .20 permitted in the other
 g["provision"]["provision"] = [{"type": "deny", "period": base["provision"]["period"],
                                 "code": [{"coding": [{"system": cc.POLICY_CS, "code": cc.P + "18"}]}]}]
-assert "grouping code in one export contradicts its child in the other" in {x[2] for x in cc.compare(base, g)}
+assert "module code in one export contradicts its child in the other" in {x[2] for x in cc.compare(base, g)}
 # de-identification placeholder at a validator location -> artefact, not an export error
 d = {"meta": {"extension": [{"url": "replaced"}]}, "identifier": [{"system": "replaced"}], "patient": {"reference": "Patient/1"}}
 assert cc.anon_at(d, "Consent.meta.extension[0]") and cc.anon_at(d, "Consent.identifier[0]")
@@ -97,6 +100,13 @@ def mutations():
         ("top_level_code", m(lambda r: r["provision"].update(code=[{"coding": [{"system": cc.POLICY_CS, "code": P + "7"}]}])),
          "incorrect", {"structure"}),
         ("grouping_denied", m(lambda r: add_prov(r, 1, "deny")), "incorrect", {"contradiction", "terminology"}),
+        ("retro_in_1.6f", m(lambda r: add_prov(r, 45, "permit")), "incorrect", {"consistency"}),
+        ("refusal_with_permits", m(lambda r: r["policy"][0].update(uri="urn:oid:2.16.840.1.113883.3.1937.777.24.2.4054")),
+         "incorrect", {"contradiction"}),
+        ("package_2026", m(lambda r: (r["meta"].update(profile=[cc.PROFILE + "|1.0.9"]), r["category"][1]["coding"][0].update(system=cc.CAT_CS_2026),
+                                      r["provision"]["period"].pop("end"))), "correct", set()),
+        ("category_vs_profile", m(lambda r: (r["meta"].update(profile=[cc.PROFILE + "|1.0.8"]),
+                                             r["category"][1]["coding"][0].update(system=cc.CAT_CS_2026))), "minor_issues", {"terminology"}),
         ("source_display_only", m(lambda r: r.update(sourceReference={"display": "SAP"})), "incorrect", {"required"}),
     ]
 
@@ -108,4 +118,54 @@ for name, r, verdict, cats in mutations():
     ok &= good
     print(f"{'PASS' if good else 'FAIL'} {name:20} verdict={got_v:12} categories={got_c}")
 assert ok, "checker disagrees with injected faults"
+
+# --- one signed form exported as several resources; GRZ envelope around the consent
+with tempfile.TemporaryDirectory() as tmp:
+    src = os.path.join(tmp, "c.json")
+    json.dump([base, {"schemaVersion": "2025.0.1", "presentationDate": "2025-01-01", "scope": base}], open(src, "w", encoding="utf-8"))
+    rep = cc.build_report([src], run_hl7=False)
+    assert [x["verdict"] for x in rep["resources"]] == ["correct", "minor_issues"]
+    assert "several resources for one signed form" in str(rep["resources"][1]["issues"]) and not rep["cross_export"]
+
+# --- research use: examples from the broad consent workshop
+D = date.fromisoformat
+
+
+def consent(day, form, **codes):
+    """codes: c6="permit" ...; MDAT erheben (.6) runs 5 years, everything else 30"""
+    end = lambda y: f"{int(day[:4]) + y}{day[4:]}"
+    return {"resourceType": "Consent", "status": "active", "dateTime": day,
+            "policy": [{"uri": f"urn:oid:2.16.840.1.113883.3.1937.777.24.2.{form}"}],
+            "provision": {"type": "deny", "period": {"start": day, "end": end(30)}, "provision": [
+                {"type": t, "period": {"start": day, "end": end(5 if k == "c6" else 30)},
+                 "code": [{"coding": [{"system": cc.POLICY_CS, "code": cc.P + k[1:]}]}]} for k, t in codes.items()]}}
+
+
+Y, N, V16, V172 = "permit", "deny", "1790", "2079"
+v1, v2, v3 = consent("2025-01-01", V16, c6=Y, c8=Y), consent("2025-02-01", V16, c6=N, c8=N), consent("2025-03-01", V16, c6=Y, c8=Y)
+retro = consent("2025-02-01", V172, c6=Y, c8=Y, c45=Y)
+for name, cs, data, use, want in [
+        ("used before the later refusal", [v1, v2, v3], "2025-01-15", "2025-01-17", True),
+        ("used after the refusal", [v1, v2, v3], "2025-01-15", "2025-02-15", False),
+        ("a new prospective consent does not revive old data", [v1, v2, v3], "2025-01-15", "2025-03-05", False),
+        ("new data under the new consent", [v1, v2, v3], "2025-03-02", "2025-03-05", True),
+        ("consent only after collection", [v3], "2025-01-15", "2025-03-05", False),
+        ("later 1.7.2 denies retrospective use", [v1, consent("2025-02-01", V172, c6=Y, c8=Y, c45=N)], "2025-01-15", "2025-02-15", False),
+        ("later 1.7.2 omits the retrospective module", [v1, consent("2025-02-01", V172, c6=Y, c8=Y)], "2025-01-15", "2025-02-15", False),
+        ("later 1.6 does not touch earlier data", [v1, v3], "2025-01-15", "2025-03-05", True),
+        ("retrospective permit", [retro], "2025-01-15", "2025-02-15", True),
+        ("retrospective permit, then full refusal", [retro, consent("2025-03-01", V172, c6=N, c8=N, c45=N)], "2025-01-15", "2025-04-01", False),
+        ("refusal, then retrospective permit", [v2, consent("2025-03-01", V172, c6=Y, c8=Y, c45=Y)], "2025-01-15", "2025-04-01", True),
+        ("collected on the day of signature", [v1], "2025-01-01", "2025-02-01", True),
+        ("collected after 5 years", [v1], "2030-06-01", "2030-07-01", False),
+        ("used after 30 years", [v1], "2025-01-15", "2055-06-01", False),
+        ("module only", [consent("2025-01-01", V16, c1=Y)], "2025-01-15", "2025-02-01", True),
+        ("module only, collected after 5 years", [consent("2025-01-01", V16, c1=Y)], "2030-06-01", "2030-07-01", False),
+        ("module permitted, use denied", [consent("2025-01-01", V16, c1=Y, c8=N)], "2025-01-15", "2025-02-01", False),
+        ("one resource per policy", [consent("2025-01-01", V16, c6=Y), consent("2025-01-01", V16, c8=Y)], "2025-01-15", "2025-02-01", True),
+        ("minor's own form only", [consent("2025-01-01", "3544", c6=Y, c8=Y)], "2025-01-15", "2025-02-01", False),
+        ("not in force", [{**v1, "status": "inactive"}], "2025-01-15", "2025-02-01", False)]:
+    got, reason, _ = evaluate(cs, D(data), D(use))
+    assert got == want, (name, got, reason)
+    print(f"PASS research use: {name:52} {'granted' if got else 'no'}")
 print("all tests PASS")

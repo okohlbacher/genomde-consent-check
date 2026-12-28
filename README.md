@@ -2,16 +2,16 @@
 
 A command-line tool that checks FHIR R4 `Consent` resources against the
 **MII Kerndatensatz Modul Consent**: the profile `mii-pr-consent-einwilligung`
-in package `de.medizininformatikinitiative.kerndatensatz.consent` 2025.0.1,
+in package `de.medizininformatikinitiative.kerndatensatz.consent` 2025.0.x and 2026.0.0,
 together with the rules of its implementation guide (IG).
 
 For every consent it reports errors and warnings from three sources:
 
 | Source | Covers |
 |---|---|
-| **Rule checker** | Profile constraints plus IG rules that the profile itself does not encode: valid document OIDs, validity periods, grouping codes, contradictions. |
+| **Rule checker** | Profile constraints plus IG rules that the profile itself does not encode: valid document OIDs, validity periods, module codes, signed form vs. permitted policies, contradictions. |
 | **HL7 FHIR validator** | Formal FHIR R4 and profile conformance, terminology bindings, display names. It runs the official validator. |
-| **Cross-export comparison** | Consistency between several exports of the same case, e.g. from two source systems. |
+| **Cross-export comparison** (optional) | Consistency between several exports of the same person's consent, e.g. from two source systems. |
 
 The repository also contains a de-identification script for consent files.
 
@@ -65,8 +65,8 @@ py -m pipx ensurepath        # once; then open a new terminal
 pipx install genomde-consent-check
 ```
 
-**Pinned version.** `pipx install genomde-consent-check==2.0.1`, or straight from
-GitHub: `pipx install git+https://github.com/okohlbacher/genomde-consent-check@v2.0.1`.
+**Pinned version.** `pipx install genomde-consent-check==2.1.0`, or straight from
+GitHub: `pipx install git+https://github.com/okohlbacher/genomde-consent-check@v2.1.0`.
 
 - **Update:** `pipx upgrade genomde-consent-check`.
 - **Uninstall:** `pipx uninstall genomde-consent-check`.
@@ -150,6 +150,9 @@ genomde-consent-check FILE_OR_DIRECTORY [...]
 - a JSON array of `Consent` resources, or
 - a `Bundle` whose entries are `Consent` resources.
 
+A consent may also be wrapped as in the GRZ metadata
+(`{"schemaVersion": …, "presentationDate": …, "scope": <Consent>}`).
+
 **Options**
 
 | Option | Effect |
@@ -157,7 +160,8 @@ genomde-consent-check FILE_OR_DIRECTORY [...]
 | *(none)* | Human-readable issue list on stdout. |
 | `--json` | JSON issue report on stdout (see [3.2](#32-json-report)). |
 | `--no-hl7` | Skip the HL7 validator. Fast and offline. |
-| `--no-cross` | Skip the cross-export comparison. |
+| `--cross` | Compare exports of the same person's consent (see below). |
+| `--data-date DATE`, `--usage-date DATE` | Evaluate research use (see [4.1](#41-research-use-experimental)). |
 | `-v`, `--verbose` | Also list info-level findings. |
 | `--validator PATH` | Path to `validator_cli.jar` (default `~/.fhir/validator_cli.jar`). |
 | `--tx URL` | Terminology server for the validator (default `https://tx.fhir.org/r4`). Use `n/a` to work offline. |
@@ -168,12 +172,19 @@ genomde-consent-check FILE_OR_DIRECTORY [...]
 genomde-consent-check exports/                         # everything, text report
 genomde-consent-check --json exports/ > report.json    # JSON for further processing
 genomde-consent-check --no-hl7 exports/site_a.json     # quick offline check of one file
+genomde-consent-check --data-date 2025-10-01 exports/  # may data from this date be used today?
 ```
 
-**Cross-export comparison.** The comparison needs files named
-`<case>_<source>.json`, e.g. `CASE7_kis.json` and `CASE7_gics.json`. All
-files sharing the part before the last `_` count as exports of the same
-case, and every consent in one is compared with every consent in the other.
+**Consent package.** The rules follow the package a consent declares through
+the profile version in `meta.profile`: `|1.0.8` stands for 2025.0.x, `|1.0.9`
+for 2026.0.0. Without a version, the MII category system decides. The HL7
+validator runs once per package.
+
+**Cross-export comparison.** `--cross` compares files named
+`<case>_<source>.json`, e.g. `CASE7_kis.json` and `CASE7_gics.json`: all files
+sharing the part before the last `_` count as one case. Use it only if these
+files describe the *same person*. For different people, the reported
+contradictions mean nothing.
 
 **Runtime.** Without the validator, the checks take milliseconds per consent.
 With the validator, expect about 30 s of start-up plus a fraction of a second
@@ -201,7 +212,7 @@ Each consent gets a **verdict**:
 
 ```
 MII consent check: 3 resources  correct=1  incorrect=1  minor_issues=1
-profile de.medizininformatikinitiative.kerndatensatz.consent#2025.0.1;  HL7 validator: ~/.fhir/validator_cli.jar
+profile de.medizininformatikinitiative.kerndatensatz.consent#2025.0.1, 2026.0.0;  HL7 validator: ~/.fhir/validator_cli.jar
 
 == CASE7_kis.json#0  INCORRECT  (2 errors, 1 warnings)
    ERROR [policy_uri] policy.uri is a bare OID (needs urn:oid: prefix) — 2.16.840.1.113883.3.1937.777.24.2.2079
@@ -233,7 +244,7 @@ gives the count, followed by the first locations.
 ```jsonc
 {
   "profile": "https://www.medizininformatik-initiative.de/fhir/modul-consent/StructureDefinition/mii-pr-consent-einwilligung",
-  "package": "de.medizininformatikinitiative.kerndatensatz.consent#2025.0.1",
+  "package": "de.medizininformatikinitiative.kerndatensatz.consent#2025.0.1, 2026.0.0",
   "hl7_validator": "/home/user/.fhir/validator_cli.jar",   // or "not run" / reason it was skipped
   "summary": {
     "resources": 3,
@@ -247,7 +258,7 @@ gives the count, followed by the first locations.
                 "rule": "policy.uri is a bare OID (needs urn:oid: prefix)",
                 "detail": "2.16.840.1.113883.3.1937.777.24.2.2079"}]
   }],
-  "cross_export": [{
+  "cross_export": [{                                       // filled with --cross
     "case": "CASE7", "a": "CASE7_kis.json#0", "b": "CASE7_gics.json#0",
     "issues": [{"severity": "error", "source": "checker", "category": "consistency",
                 "rule": "same policy permitted in one export and denied in the other", "detail": ".27: deny vs permit"}]
@@ -283,7 +294,7 @@ produced. Use the verdicts in the JSON report to fail a pipeline.
 | At least two categories: LOINC `57016-8` and MII `2.16.840.1.113883.3.1937.777.24.2.184` | error |
 | `patient` present, as reference or identifier (system + value) | error |
 | `dateTime`, `status`, `policy` present | error |
-| Every provision has `type` and `period.start`/`period.end`; nested provisions have a code | error |
+| Every provision has `type`, `period.start` and `period.end` (`end` is optional with profile 1.0.9); nested provisions have a code | error |
 | `sourceReference` has a `reference`; `DomainReference` has `domain` and a status code | error |
 | `meta.profile` version suffix, if present, is a profile version (`\|1.0.8`/`\|1.0.9`), not a package version | warning |
 
@@ -311,8 +322,10 @@ Consent document OIDs:
 | Provision code system is exactly `urn:oid:2.16.840.1.113883.3.1937.777.24.5.3` | error |
 | Provision code exists in the MII policy CodeSystem | error |
 | Provision code has a coding, not only text | error |
-| MII category code system is exactly `…/mii-cs-consent-consent_category` | error |
-| Level-0 grouping code (e.g. `.1`, `.10`, `.14`) used instead of a concrete policy | warning |
+| MII category code system is `…/mii-cs-consent-consent_category` (2025.0.x) or `…/mii-cs-consent-version-modules` (2026.0.0) | error |
+| MII category code system does not match the declared profile version | warning |
+| Module codes (level 1, e.g. `.1`, `.10`, `.14`), alone or mixed with policy codes (level 2) | warning |
+| Policy code only in the TFCU policy table v16, not yet in a published CodeSystem | warning |
 | Deprecated policy code | info |
 
 ### periods: validity
@@ -321,6 +334,7 @@ Consent document OIDs:
 |---|---|
 | Overall period is 30 years; for minors' forms it ends at majority | warning |
 | Each permitted policy has its IG validity: 5 years (e.g. MDAT/BIOMAT erheben) or 30 years | warning |
+| Retrospective policies (`.45`–`.47`, `.51`–`.53`) run as long as the consent itself | warning |
 | Nested period inside the overall period | warning |
 | Nested period ends before it starts | error |
 
@@ -329,7 +343,8 @@ Consent document OIDs:
 | Check | Severity |
 |---|---|
 | Same policy both permitted and denied in overlapping periods | error |
-| Grouping code and one of its child codes with opposite types | error |
+| Module code and one of its policies with opposite types | error |
+| Refusal or complete withdrawal that contains permits | error |
 | Policy permitted while its prerequisite is denied (e.g. *MDAT wissenschaftlich nutzen* without *MDAT speichern*) | error |
 | Top-level provision is `permit` (IG: `deny` plus nested permits) | warning |
 
@@ -340,11 +355,14 @@ Consent document OIDs:
 | XACML in `policyRule` names a different Broad Consent version than `policy.uri` | warning |
 | XACML base64-encoded more than once | warning |
 | Overall period starts more than a year before signature (backdated) | warning |
-| Consent valid before it was signed (`period.start` before `dateTime`) | warning |
-| *Across exports:* one export uses a minors' form, the other an adult form | error |
-| *Across exports:* same policy permitted in one and denied in the other | error |
-| *Across exports:* grouping code in one contradicts a child code in the other | error |
-| *Across exports:* different documents, signature dates, or policy codes covered | warning |
+| `period.start` before `dateTime`: `dateTime` must be the signature date, not the date of a merge or an export | warning |
+| Permits policies the signed form does not contain: retrospective use (`.44`–`.47`, `.50`–`.53`) and transfer outside the GDPR level (`.48`, `.49`, `.54`, `.55`) exist only in 1.7.2, GECCO83 only in 1.6f | error |
+| Several resources in one file for the same date and document: one signed form must be one resource | warning |
+| 1.7.2 consent that doesn't state the retrospective module: read as deny; state the deny explicitly | info |
+| *Across exports (`--cross`):* one export uses a minors' form, the other an adult form | error |
+| *Across exports (`--cross`):* same policy permitted in one and denied in the other | error |
+| *Across exports (`--cross`):* module code in one contradicts a policy in the other | error |
+| *Across exports (`--cross`):* different documents, signature dates, or policy codes covered | warning |
 
 ### HL7 validator findings
 
@@ -360,6 +378,42 @@ Validator issues are reported as-is under `[HL7]`, with these adjustments:
   - the MII category CodeSystem is missing from the package;
   - the FHIR base `consent-category` binding is non-mandatory;
   - the FHIR base `consent-policy` binding is non-mandatory.
+
+### 4.1 Research use (experimental)
+
+`--data-date` answers a second question: may data collected on that date be
+used for research on `--usage-date` (default: today)? All consents in one
+file are evaluated together, so a file must hold the consents of **one
+person**.
+
+```bash
+genomde-consent-check --data-date 2025-01-15 --usage-date 2025-02-15 patient.json
+```
+
+The answer is yes in two cases:
+
+- **Prospective.** The last consent signed on or before the data date permits
+  *MDAT erheben* (`.6`) on that date. That consent and every later one permit
+  *MDAT wissenschaftlich nutzen* (`.8`) on the usage date. A later 1.7.2
+  consent must also permit retrospective use (`.45`).
+- **Retrospective.** The most recent consent is a 1.7.2 consent signed after
+  the data date, and it permits `.45` and `.8`.
+
+Whenever the consent leaves room for interpretation, the answer is no:
+
+- A missing answer to the retrospective module of 1.7.2 counts as a deny,
+  because it can't be told from "not asked".
+- Deny wins within one signing date, and a deny doesn't expire.
+- A policy that isn't stated falls back to its module (`.1`, `.44`). A module
+  permit covers data collection for 5 years only.
+- Ignored: consents that aren't `active`, consents signed after the usage
+  date, forms filled in by minors themselves (`…3543`, `…3544`), and
+  consents without a valid document OID.
+- `dataPeriod` is not evaluated.
+
+The rules follow the current discussion for GRZ and KDK
+([grz-tools PR 781](https://github.com/BfArM-MVH/grz-tools/pull/781)) and may
+change with it. The result is a technical aid, not a legal assessment.
 
 ## 5. De-identifying consent files
 
@@ -421,17 +475,18 @@ Starts from the official MII example consent (Broad Consent 1.6f) and checks:
 | Unmodified example | no consistency finding |
 | XACML says `MII_BC_Erwachsene\|1.8`, base64-encoded twice | "Xacml content is base64-encoded 2 times" and "Xacml names a different Broad Consent version than policy.uri" |
 | Overall period starts 1970 | "overall period backdated" |
-| Signed six months after the period starts | "consent valid before it was signed" |
+| `dateTime` six months after the period starts | "period starts before dateTime" |
 | Two identical exports | no cross-export finding |
 | Second export: minors' form, one policy denied, different signature date | "minors' … adult form", "same policy permitted … denied", "signature dates differ" |
-| Second export denies grouping code `.18`, first permits child `.20` | "grouping code in one export contradicts its child in the other" |
+| Second export denies module `.18`, first permits its policy `.20` | "module code in one export contradicts its child in the other" |
+| The same form exported twice, once in a GRZ envelope | "several resources for one signed form" on the second |
 | Validator location on an element holding `"replaced"` | recognised as a de-identification artefact; the resource root or unrelated elements are not |
 | HL7 validator fails (simulated; skipped on Windows) | report is still produced; the failure and its cause appear in the report header |
 
 ### 6.2 `test_genomde_consent_check.py`: injected faults
 
-Runs the complete rule checker on the official MII example and 16 variants,
-each with one injected fault. It asserts that the verdict and the failing
+Runs the complete rule checker on the official MII example and 20 variants,
+19 of them faulty. It asserts that the verdict and the failing
 categories are exactly as expected:
 
 | Case | Injected fault | Expected verdict | Expected categories |
@@ -448,13 +503,25 @@ categories are exactly as expected:
 | `bare_oid` | `policy.uri` without `urn:oid:` | incorrect | policy_uri |
 | `policy_is_category` | `policy.uri` = category code `…24.2.184` | incorrect | policy_uri |
 | `typo_system` | provision system `2.16.840.113883…` (digit missing) | incorrect | terminology |
-| `level0_code` | grouping code `.1` instead of `.8` | minor_issues | terminology |
+| `level0_code` | module code `.1` instead of `.8` | minor_issues | terminology |
 | `top_5_years` | overall period only 5 years | minor_issues | periods |
 | `permit_and_deny` | policy `.8` permitted and denied | incorrect | contradiction |
 | `prereq_denied` | `.7` (MDAT speichern) denied while `.8` permitted | incorrect | contradiction |
-| `grouping_denied` | grouping code `.1` denied while its children are permitted | incorrect | contradiction, terminology |
+| `grouping_denied` | module `.1` denied while its policies are permitted | incorrect | contradiction, terminology |
+| `refusal_with_permits` | refusal document (`…4054`) with permits | incorrect | contradiction |
+| `retro_in_1.6f` | retrospective policy `.45` in a 1.6f consent | incorrect | consistency |
+| `category_vs_profile` | 2026.0.0 category system with profile 1.0.8 | minor_issues | terminology |
+| `package_2026` | valid 2026.0.0 consent: new category system, open period | correct | – |
 
-### 6.3 `genomde-consent-deid --selftest`
+### 6.3 `test_genomde_consent_check.py`: research use
+
+Runs 20 consent histories through the evaluation of section 4.1 and asserts
+the answer. They cover consent followed by refusal and new consent,
+retrospective permits, denials and omissions, data collected on the day of
+signature and after 5 years, use after 30 years, module codes only, one
+resource per policy, minors' own forms and inactive consents.
+
+### 6.4 `genomde-consent-deid --selftest`
 
 De-identifies a synthetic Bundle (Patient, Organization, Consent, Provenance)
 and asserts:
@@ -468,7 +535,7 @@ and asserts:
   names are unchanged.
 - **Idempotent:** running it again on the output finds nothing left to change.
 
-### 6.4 Testing with the HL7 validator
+### 6.5 Testing with the HL7 validator
 
 The automated tests run offline and don't use the validator. To check the
 validator integration, run the full check on the official examples:
@@ -501,6 +568,18 @@ behaviour; see [section 7](#7-known-issues-in-the-specification).
   `mii-cs-consent-consent_category` but doesn't include it, so the validator
   can't check that code. This checker verifies it itself.
 
+- **Category code system.** Package 2026.0.0 requires
+  `mii-cs-consent-version-modules` instead of
+  `mii-cs-consent-consent_category`, but the MII kept publishing examples with
+  the old one.
+- **Validity of retrospective policies.** The CodeSystem states 30 years,
+  while the TFCU policy table v16 marks this as open ("entsprechend Gültigkeit
+  BC, 30?"). The checker therefore compares them with the period of the
+  consent itself.
+- **Minors.** The IG ends a minor's consent at majority, but in practice it
+  may continue if re-contact stays unanswered. The checker reports a 30-year
+  period as info only.
+
 **Rule sources**
 
 - [MII IG Modul Consent](https://www.medizininformatik-initiative.de/Kerndatensatz/Modul_Consent/IGMIIKDSModulConsent-TechnischeImplementierung-FHIRProfile-Consent.html):
@@ -514,5 +593,5 @@ behaviour; see [section 7](#7-known-issues-in-the-specification).
 
 The code is under the MIT License (see `LICENSE`).
 
-The files in `genomde_consent_check/data/mii-consent-2025.0.1/` are © TMF e. V. and licensed under
-CC BY 4.0 (see `genomde_consent_check/data/mii-consent-2025.0.1/NOTICE.md`).
+The files in `genomde_consent_check/data/` are © TMF e. V. and licensed under
+CC BY 4.0 (see the `NOTICE.md` in each folder).

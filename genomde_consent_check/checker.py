@@ -11,43 +11,46 @@ de.medizininformatikinitiative.kerndatensatz.consent#2025.0.1 plus the IG text
 Each finding: (severity, category, rule, detail); categories are listed in CATEGORIES.
 """
 import argparse, base64, collections, glob, json, os, re, shutil, subprocess, sys, tempfile, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 
 # Policy CodeSystem + IG examples from the MII package (CC BY 4.0, see data/mii-consent-2025.0.1/NOTICE.md);
 # override with CONSENT_PKG=<path to an unpacked package/ directory>.
 PKG = os.environ.get("CONSENT_PKG", os.path.join(os.path.dirname(os.path.realpath(__file__)), "data", "mii-consent-2025.0.1"))
+POLICY_CODESYSTEM = os.path.join(os.path.dirname(os.path.realpath(__file__)), "data", "mii-consent-2026.0.0",
+                                 "CodeSystem-MiiConsentPolicyCodeSystem.json")
+PACKAGES = {"1.0.8": "2025.0.1", "1.0.9": "2026.0.0"}  # Einwilligung profile version -> KDS consent package
 PROFILE = "https://www.medizininformatik-initiative.de/fhir/modul-consent/StructureDefinition/mii-pr-consent-einwilligung"
 POLICY_CS = "urn:oid:2.16.840.1.113883.3.1937.777.24.5.3"
 P = "2.16.840.1.113883.3.1937.777.24.5.3."
 CAT_CS = "https://www.medizininformatik-initiative.de/fhir/modul-consent/CodeSystem/mii-cs-consent-consent_category"
-CAT_CS_2027 = "https://www.medizininformatik-initiative.de/fhir/modul-consent/CodeSystem/mii-cs-consent-version-modules"
+CAT_CS_2026 = "https://www.medizininformatik-initiative.de/fhir/modul-consent/CodeSystem/mii-cs-consent-version-modules"
 CAT_CODE = "2.16.840.1.113883.3.1937.777.24.2.184"
 
 CATEGORIES = {
     "structure": "not a well-formed FHIR R4 Consent (resourceType, unknown elements, null/empty values, bad dateTime syntax, forbidden nesting)",
     "required": "a mandatory element of the MII profile is missing or wrong (scope, category slices, patient, dateTime, policy, provision periods, provision codes)",
     "policy_uri": "Consent.policy.uri is not a valid MII Broad Consent document OID of the form urn:oid:2.16.840.1.113883.3.1937.777.24.2.NNNN",
-    "terminology": "provision codes not from the MII policy CodeSystem urn:oid:2.16.840.1.113883.3.1937.777.24.5.3, wrong category system, or grouping/deprecated codes",
+    "terminology": "provision codes not from the MII policy CodeSystem urn:oid:2.16.840.1.113883.3.1937.777.24.5.3, wrong category system, or module/deprecated codes",
     "periods": "validity periods deviate from the IG (overall 30 years; per-policy 5/30 years; nested period outside overall period)",
     "contradiction": "logically contradictory provisions (same policy permitted and denied, or a policy permitted while its prerequisite is denied)",
     "consistency": "internally or cross-export inconsistent (XACML vs policy.uri, backdated or late-signed consent, exports of one case disagree)",
 }
 
-# IG table "Eindeutige Identifikation des MII-Broad Consent" (2026.0.0 / 2027 ballot)
+# Version and modules CodeSystem 0.2.0 (package 2026.0.0)
 DOC_OIDS = {
     "1790": "1.6d", "4053": "1.6d Ablehnung", "2718": "1.6d Komplettwiderruf", "2719": "1.6d Teilwiderruf",
     "1791": "1.6f", "2720": "1.6f Komplettwiderruf", "2721": "1.6f Teilwiderruf",
     "2079": "1.7.2", "4054": "1.7.2 Ablehnung", "2722": "1.7.2 Komplettwiderruf", "2723": "1.7.2 Teilwiderruf",
     "3542": "1.7.2 Eltern/Sorgeberechtigte Minderjährige", "3543": "1.7.2 Minderjährige 7-11",
     "3544": "1.7.2 Minderjährige 12-17", "4031": "Zusatzmodul ACRIBiS", "4036": "Zusatzmodul PROM",
-    "4037": "Zusatzmodul SNID", "4048": "Zusatzmodul DZPG",
+    "4037": "Zusatzmodul SNID", "4048": "Zusatzmodul DZPG", "4052": "Zusatzmodule",
 }
 MINOR_DOCS = {"3542", "3543", "3544"}  # consent ends at majority, not after 30 years
-# IG code-systems page, column "Gültigkeit" (years; 0 = einmalig/one-off). Level-0 grouping codes have none.
-VALIDITY = {**{c: 30 for c in (2, 3, 4, 5, 7, 8, 9, 37, 45, 46, 47, 49, 12, 13, 16, 17, 20, 22, 23, 51, 52, 53, 55,
-                               27, 28, 29, 31, 43, 34, 56, 36, 65, 41, 42)},
-            **{c: 5 for c in (6, 15, 39, 19, 21, 25, 58, 60, 62, 64)}, **{c: 0 for c in (11, 38, 40, 33)}}
-DEPRECATED = {16, 17, 46, 47, 41, 42}  # 16/17/46/47 deprecated in 2026.0.0, 41/42 already in 2025.0.1
+REFUSALS = {n for n, d in DOC_OIDS.items() if "Ablehnung" in d or "Komplettwiderruf" in d}
+NOT_CONSENT = REFUSALS | {n for n, d in DOC_OIDS.items() if "Teilwiderruf" in d}
+MODULES_172 = set(range(44, 56))  # retrospective use, transfer outside the GDPR level: only in form 1.7.2
+MODULES_16F = {32, 33, 34, 35, 36, 40, 41, 42, 43, 56}  # Z1 GECCO83: only in form 1.6f
 # prerequisite -> dependants: permitting a dependant while the prerequisite is DENIED is contradictory
 REQUIRES = {3: (4, 5), 7: (8, 9, 49), 11: (12, 13, 38), 12: (13,), 15: (16, 17, 39), 20: (21, 22, 23, 55),
             45: (46, 47), 51: (52, 53)}
@@ -61,15 +64,25 @@ STATUS = {"draft", "proposed", "active", "rejected", "inactive", "entered-in-err
 DT = re.compile(r"^\d{4}(-\d{2}(-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2}))?)?)?$")
 
 
-def _codes():
-    out = {}
+def _load_codes():
+    """Policy CodeSystem 1.1.0 (package 2026.0.0, a superset of all earlier ones)
+    -> {code: (display, parent)}, {n: validity in years}, {deprecated n}"""
+    codes, validity, deprecated = {}, {}, set()
     def walk(cs, parent=None):
         for c in cs:
-            out[c["code"]] = (c.get("display"), parent)
+            n = int(c["code"].rsplit(".", 1)[1])
+            props = {p["code"]: next((v for k, v in p.items() if k.startswith("value")), None) for p in c.get("property", [])}
+            codes[c["code"]] = (c.get("display"), parent)
+            if m := re.fullmatch(r"P(\d+)Y", str(props.get("period-of-validity"))):
+                validity[n] = int(m[1])
+            if props.get("status") == "deprecated":
+                deprecated.add(n)
             walk(c.get("concept", []), c["code"])
-    walk(json.load(open(f"{PKG}/CodeSystem-MiiConsentPolicyCodeSystem.json", encoding="utf-8"))["concept"])
-    return out
-CODES = _codes()
+    walk(json.load(open(POLICY_CODESYSTEM, encoding="utf-8"))["concept"])
+    return codes, validity, deprecated
+CODES, VALIDITY, DEPRECATED = _load_codes()
+UNPUBLISHED = {125, 126}  # in the TFCU policy table v16 (SNID), not yet in a published CodeSystem
+RETRO = {45, 46, 47, 51, 52, 53}  # valid as long as the consent itself (TFCU table v16)
 
 
 def ymd(s):
@@ -114,6 +127,19 @@ def unwrap_b64(s, max_layers=5):
     return txt, layers
 
 
+def profile_version(r):
+    """Profile version a consent declares in meta.profile, or None."""
+    for p in (r.get("meta") or {}).get("profile") or []:
+        base, _, ver = str(p).partition("|")
+        if base == PROFILE and ver in PACKAGES:
+            return ver
+    return None
+
+
+def uses_2026_category(r):
+    return any(x.get("system") == CAT_CS_2026 for c in r.get("category") or [] for x in c.get("coding") or [])
+
+
 def check(r):
     out = []
     add = lambda sev, cat, rule, det="": out.append((sev, cat, rule, str(det)))
@@ -126,6 +152,7 @@ def check(r):
             add("error", "structure", "element not defined in FHIR R4 Consent", k)
     for p in empties(r):
         add("error", "structure", "null/empty value (forbidden in FHIR JSON)", p)
+    declared = profile_version(r)
     prof = (r.get("meta") or {}).get("profile") or []
     if not prof:
         add("info", "required", "meta.profile not declared")
@@ -133,10 +160,12 @@ def check(r):
         base, _, ver = p.partition("|")
         if base != PROFILE:
             add("error", "required", "wrong meta.profile", p)
-        elif ver and ver not in ("1.0.8", "1.0.9"):
+        elif ver and ver not in PACKAGES and not re.match(r"20(2[7-9]|[3-9]\d)\.", ver):  # from 2027 on: package version
             add("warning", "required", "meta.profile version is not a profile version", ver)
     if r.get("status") not in STATUS:
         add("error", "required", "status missing/invalid", repr(r.get("status")))
+    elif r["status"] != "active":
+        add("info", "required", "status is not active: the consent grants nothing", r["status"])
 
     # --- scope / category
     sc = (r.get("scope") or {}).get("coding") or []
@@ -153,10 +182,13 @@ def check(r):
         add("error", "required", "category:mii …24.2.184 must occur once", len(mii))
     for c in mii:
         for x in c["coding"]:
-            if x.get("code") == CAT_CODE and x.get("system") == CAT_CS_2027:
-                add("error", "terminology", "category:mii uses 2027-ballot system mii-cs-consent-version-modules (2025.0.1 requires mii-cs-consent-consent_category)")
-            elif x.get("code") == CAT_CODE and x.get("system") != CAT_CS:
+            if x.get("code") != CAT_CODE:
+                continue
+            if x.get("system") not in (CAT_CS, CAT_CS_2026):
                 add("error", "terminology", "category:mii wrong system", x.get("system"))
+            elif declared and x["system"] != (CAT_CS_2026 if declared == "1.0.9" else CAT_CS):
+                add("warning", "terminology", "category:mii system does not match the declared profile version",
+                    f"{x['system'].rsplit('/', 1)[1]} with |{declared}")
 
     # --- patient / dateTime / source
     pat = r.get("patient")
@@ -241,7 +273,8 @@ def check(r):
     elif prov["type"] != "deny":
         add("warning", "contradiction", "top-level provision is permit (IG opt-in pattern: deny + nested permits)")
     per = prov.get("period") or {}
-    if not (per.get("start") and per.get("end")):
+    end_optional = declared == "1.0.9"  # relaxed from 1..1 to 0..1; an open period never expires
+    if not (per.get("start") and (per.get("end") or end_optional)):
         add("error", "required", "provision.period start and end required")
     for v in per.values():
         if isinstance(v, str) and not DT.match(v):
@@ -250,22 +283,22 @@ def check(r):
         if prov.get(k) is not None:
             add("error", "structure", f"provision.{k} not allowed (max 0)")
     y = years(per)
-    if y is not None and abs(y - 30) > 0.1:
+    if y is not None and abs(y - 30) > 0.1 and not doc_oids & NOT_CONSENT:
         if minor and y < 30:
             add("info", "periods", "minor's consent: overall period ends before 30 years (expected: ends at majority)", f"{y} y")
         else:
             add("warning", "periods", "overall provision.period is not 30 years", f"{y} y ({per.get('start', '')[:10]}..{per.get('end', '')[:10]})")
     if minor and y is not None and abs(y - 30) <= 0.1:
-        add("info", "periods", "minor's consent (…24.2.3542-3544) runs 30 years; IG: must end at majority")
+        add("info", "periods", "minor's consent (…24.2.3542-3544) runs 30 years; IG: ends at majority")
     sig, start = ymd(dt or ""), ymd(per.get("start") or "")
     if sig and start:
         gap = (sig - start).days
         if gap > 365:
             add("warning", "consistency", "overall period backdated: starts >1 year before signature "
-                "(retrospective use belongs in retrospective policy codes / dataPeriod)", f"start {start} vs signed {sig}")
+                "(retrospective use belongs in retrospective policy codes / dataPeriod)", f"start {start} vs dateTime {sig}")
         elif gap > 1:
-            add("warning", "consistency", "consent valid before it was signed (period.start before dateTime)",
-                f"start {start} vs signed {sig} ({gap} days)")
+            add("warning", "consistency", "period starts before dateTime (dateTime must be the signature date, not a merge or export date)",
+                f"start {start} vs dateTime {sig} ({gap} days)")
         elif gap < -1:
             add("info", "periods", "provision.period.start after signature dateTime", f"{start} vs {sig}")
 
@@ -282,7 +315,7 @@ def check(r):
         if s.get("type") not in ("deny", "permit"):
             add("error", "required", "nested provision.type missing/invalid", tag)
         sp = s.get("period") or {}
-        if not (sp.get("start") and sp.get("end")):
+        if not (sp.get("start") and (sp.get("end") or end_optional)):
             add("error", "required", "nested provision.period start and end required", tag)
         for v in sp.values():
             if isinstance(v, str) and not DT.match(v):
@@ -308,20 +341,40 @@ def check(r):
                 if x.get("system") != POLICY_CS:
                     add("error", "terminology", "provision code system is not urn:oid:…24.5.3 (required binding)", f"{tag}: {x.get('system')}")
                 if code not in CODES:
-                    add("error", "terminology", "provision code not in MII policy CodeSystem", f"{tag}: {code}")
+                    if code in {P + str(u) for u in UNPUBLISHED}:
+                        add("warning", "terminology", "policy code only in the TFCU table v16, not in a published CodeSystem", f"{tag}: {code}")
+                    else:
+                        add("error", "terminology", "provision code not in MII policy CodeSystem", f"{tag}: {code}")
                     continue
                 n = int(code.rsplit(".", 1)[1])
-                if CODES[code][1] is None:
-                    add("warning", "terminology", "level-0 grouping code used as policy (has no validity; use level-1 codes)", f"{tag}: .{n}")
                 if n in DEPRECATED:
                     add("info", "terminology", "policy code deprecated (2026.0.0)", f".{n}")
-                v = VALIDITY.get(n)
-                if s.get("type") == "permit" and v in (5, 30) and sy is not None and abs(sy - v) > 0.1 and not (minor and sy < v):
-                    validity_off.append(f".{n}:{sy}y(IG {v}y)")
+                v = y if n in RETRO else VALIDITY.get(n)
+                if s.get("type") == "permit" and v and sy is not None and abs(sy - v) > 0.1 and not (minor and sy < v):
+                    validity_off.append(f".{n}:{sy}y(IG {v:g}y)")
                 by_code.setdefault(n, []).append((s.get("type"), sp, tag))
 
     if validity_off:
         add("warning", "periods", f"{len(validity_off)} nested provisions deviate from per-policy validity (IG: 5 or 30 y)", " ".join(validity_off[:6]) + (" …" if len(validity_off) > 6 else ""))
+
+    # --- modules vs. policies, signed form vs. codes
+    modules = sorted(n for n in by_code if CODES[P + str(n)][1] is None)
+    if modules:
+        rule = ("module codes (level 1) mixed with policy codes (level 2)" if len(modules) < len(by_code)
+                else "only module codes (level 1), no policy codes (level 2)")
+        add("warning", "terminology", rule + "; modules carry no validity, state every policy", " ".join(f".{n}" for n in modules))
+    permits = {n for n, lst in by_code.items() if any(t == "permit" for t, _, _ in lst)}
+    forms = {d for d in doc_oids if DOC_OIDS[d][0].isdigit()}
+    if forms and all(DOC_OIDS[d].startswith("1.6") for d in forms):
+        absent = permits & (MODULES_172 | (set() if any(DOC_OIDS[d].startswith("1.6f") for d in forms) else MODULES_16F))
+        if absent:
+            add("error", "consistency", "permits policies that the signed form does not contain",
+                f"form {'/'.join(DOC_OIDS[d] for d in sorted(forms))}: " + " ".join(f".{n}" for n in sorted(absent)))
+    if doc_oids & REFUSALS and permits:
+        add("error", "contradiction", "refusal or complete withdrawal contains permits", " ".join(f".{n}" for n in sorted(permits)))
+    if any(DOC_OIDS[d].startswith("1.7") for d in forms - NOT_CONSENT) and not by_code.keys() & {44, 45}:
+        add("info", "consistency", "1.7.2 consent does not state the retrospective module (.44/.45): read as deny; "
+            "state a deny explicitly, else it cannot be told from 'not asked'")
 
     # --- contradictions
     for n, lst in by_code.items():
@@ -340,7 +393,7 @@ def check(r):
             for t1, p1, g1 in by_code.get(pn, []):
                 for t2, p2, g2 in by_code[n]:
                     if t1 != t2 and overlap(p1, p2):
-                        add("error", "contradiction", f"grouping code .{pn} is {t1} but its child .{n} is {t2}", f"{g1} vs {g2}")
+                        add("error", "contradiction", f"module code .{pn} is {t1} but its child .{n} is {t2}", f"{g1} vs {g2}")
     for pre, deps in REQUIRES.items():
         denied = [p for t, p, _ in by_code.get(pre, []) if t == "deny"]
         for d in deps:
@@ -355,6 +408,10 @@ def consents(path):
     data = json.load(open(path, encoding="utf-8"))
     items = data if isinstance(data, list) else [e.get("resource", {}) for e in data.get("entry", [])] if data.get("resourceType") == "Bundle" else [data]
     for i, r in enumerate(items):
+        # GRZ metadata wraps the consent: researchConsents[] = {schemaVersion, presentationDate, scope: <Consent>}
+        inner = r.get("scope") if isinstance(r, dict) else None
+        if "resourceType" not in r and "provision" not in r and isinstance(inner, dict) and inner.get("resourceType") == "Consent":
+            r = inner
         yield f"{os.path.basename(path)}#{i}", r
 
 
@@ -400,7 +457,7 @@ def compare(a, b):
         for n, (t, per) in x.items():
             pn = parent.get(n)
             if pn in y and y[pn][0] != t and pn not in x and overlap(per, y[pn][1]):
-                add("error", "grouping code in one export contradicts its child in the other",
+                add("error", "module code in one export contradicts its child in the other",
                     f"{ly}: .{pn} {y[pn][0]} vs {lx}: .{n} {t}")
     only_a, only_b = sorted(set(ca) - set(cb)), sorted(set(cb) - set(ca))
     if only_a or only_b:
@@ -446,7 +503,7 @@ def anon_at(r, path):
     return node == ANON or (isinstance(node, dict) and ANON in node.values())
 
 
-def hl7(items, jar=VALIDATOR_JAR, tx="https://tx.fhir.org/r4"):
+def hl7(items, jar=VALIDATOR_JAR, tx="https://tx.fhir.org/r4", package="2025.0.1"):
     """Run the official HL7 validator once over all consents -> {id: [finding, ...]} (category 'hl7').
     Issues repeated at many locations are collapsed into one finding with a count."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -456,7 +513,7 @@ def hl7(items, jar=VALIDATOR_JAR, tx="https://tx.fhir.org/r4"):
             json.dump(r, open(f, "w", encoding="utf-8"))
             files[f] = key
         out = os.path.join(tmp, "out.json")
-        cmd = [JAVA, "-jar", jar, *files, "-version", "4.0.1", "-ig", "de.medizininformatikinitiative.kerndatensatz.consent#2025.0.1",
+        cmd = [JAVA, "-jar", jar, *files, "-version", "4.0.1", "-ig", f"de.medizininformatikinitiative.kerndatensatz.consent#{package}",
                "-profile", PROFILE, "-tx", tx, "-output", out]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if not os.path.exists(out):
@@ -508,9 +565,18 @@ def case_of(path):
     return base.rsplit("_", 1)[0] if "_" in base else base
 
 
-def build_report(paths, run_hl7=True, cross=True, jar=VALIDATOR_JAR, tx="https://tx.fhir.org/r4"):
+def build_report(paths, run_hl7=True, cross=False, jar=VALIDATOR_JAR, tx="https://tx.fhir.org/r4"):
     items = [(k, r, p) for p in paths for k, r in consents(p)]
     findings = {k: check(r) for k, r, _ in items}
+    seen = {}
+    for k, r, p in items:
+        key = (p, (r.get("dateTime") or "")[:10], tuple(sorted({u.get("uri") or "" for u in r.get("policy") or []})))
+        if key[1] and key in seen:
+            first, r0 = seen[key]
+            same = r.get("provision") == r0.get("provision")
+            findings[k].append(("warning", "consistency", "several resources for one signed form (same date and document): merge them into one",
+                                f"{first}, {'identical' if same else 'different'} provisions"))
+        seen.setdefault(key, (k, r))
     hl7_note = None
     if run_hl7:
         if not os.path.exists(jar):
@@ -519,8 +585,13 @@ def build_report(paths, run_hl7=True, cross=True, jar=VALIDATOR_JAR, tx="https:/
             hl7_note = f"HL7 validator skipped: Java not found ({JAVA}); install Java 17+ or set JAVA_HOME"
         else:
             try:
-                for k, f in hl7([(k, r) for k, r, _ in items], jar, tx).items():
-                    findings[k] += f
+                by_package = collections.defaultdict(list)  # validate against the package the consent declares
+                for k, r, _ in items:
+                    by_package[PACKAGES.get(profile_version(r)) or ("2026.0.0" if uses_2026_category(r) else "2025.0.1")].append((k, r))
+                with ThreadPoolExecutor(len(by_package) or 1) as pool:  # at most one validator process per package
+                    for res in pool.map(lambda g: hl7(g[1], jar, tx, g[0]), sorted(by_package.items())):
+                        for k, f in res.items():
+                            findings[k] += f
             except RuntimeError as ex:  # e.g. terminology server unreachable: keep the other checks
                 hl7_note = f"HL7 validator failed, results without it ({ex})" + \
                     "; retry, or use --tx n/a to validate without the terminology server"
@@ -547,7 +618,7 @@ def build_report(paths, run_hl7=True, cross=True, jar=VALIDATOR_JAR, tx="https:/
     for res in resources:
         freq.update({(i["severity"], i["source"], re.sub(r"'[^']*'", "'…'", re.sub(r"^\d+ | \(x\d+\)$", "", i["rule"])))
                      for i in res["issues"] if i["severity"] != "info"})
-    return {"profile": PROFILE, "package": "de.medizininformatikinitiative.kerndatensatz.consent#2025.0.1",
+    return {"profile": PROFILE, "package": "de.medizininformatikinitiative.kerndatensatz.consent#2025.0.1, 2026.0.0",
             "hl7_validator": hl7_note or (jar if run_hl7 else "not run"),
             "summary": {"resources": len(resources), "verdicts": dict(collections.Counter(r["verdict"] for r in resources)),
                         "frequent_issues": [{"severity": s, "source": src, "rule": rule, "resources": n}
@@ -577,6 +648,13 @@ def print_report(rep, verbose=False):
             for i in iss:
                 print(f"      {tag[i['severity']]} {i['rule']} — {i['detail']}")
         print()
+    if use := rep.get("research_use"):
+        print(f"== Research use on {use['usage_date']} of data collected on {use['data_date']} (experimental, conservative; one person per file)")
+        for f in use["files"]:
+            print(f"   {'GRANTED' if f['granted'] else 'no     '} {os.path.basename(f['file'])}: {f['reason']}")
+            for n in f["notes"]:
+                print(f"           note: {n}")
+        print()
     print("== Most frequent issues (resources affected)")
     for f in s["frequent_issues"][:15]:
         print(f"   {f['resources']:3}  {tag[f['severity']]} [{f['source']}] {f['rule']}")
@@ -589,7 +667,12 @@ def main(argv=None):
     ap.add_argument("paths", nargs="*", help="JSON files or directories (a file may hold a Consent, an array, or a Bundle)")
     ap.add_argument("--json", action="store_true", help="print the JSON issue report instead of the text list")
     ap.add_argument("--no-hl7", action="store_true", help="skip the HL7 validator (fast, offline)")
-    ap.add_argument("--no-cross", action="store_true", help="skip comparing exports of the same case (files named <case>_<source>.json)")
+    ap.add_argument("--cross", action="store_true",
+                    help="compare files named <case>_<source>.json; only if they are exports of the SAME person's consent")
+    ap.add_argument("--no-cross", action="store_true", help=argparse.SUPPRESS)  # former option, now the default
+    ap.add_argument("--data-date", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                    help="evaluate research use of data collected on this date, per file (experimental, no legal advice)")
+    ap.add_argument("--usage-date", type=date.fromisoformat, metavar="YYYY-MM-DD", help="date of the research use (default: today)")
     ap.add_argument("--validator", default=VALIDATOR_JAR, help="path to validator_cli.jar (default %(default)s)")
     ap.add_argument("--install-validator", action="store_true", help="download the HL7 validator to --validator and exit")
     ap.add_argument("--tx", default="https://tx.fhir.org/r4", help="terminology server for the validator, or 'n/a' for offline")
@@ -603,7 +686,14 @@ def main(argv=None):
         ap.error("no input files or directories given")
     sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles/redirects default to a legacy code page
     paths = [p for x in a.paths for p in (sorted(glob.glob(os.path.join(x, "*.json"))) if os.path.isdir(x) else [x])]
-    rep = build_report(paths, not a.no_hl7, not a.no_cross, a.validator, a.tx)
+    if a.usage_date and not a.data_date:
+        ap.error("--usage-date needs --data-date")
+    rep = build_report(paths, not a.no_hl7, a.cross, a.validator, a.tx)
+    if a.data_date:
+        from .research_use import evaluate
+        use = a.usage_date or date.today()
+        rep["research_use"] = {"data_date": str(a.data_date), "usage_date": str(use), "files": [
+            {"file": p, **dict(zip(("granted", "reason", "notes"), evaluate([r for _, r in consents(p)], a.data_date, use)))} for p in paths]}
     if a.json:
         json.dump(rep, sys.stdout, ensure_ascii=False, indent=1)
     else:

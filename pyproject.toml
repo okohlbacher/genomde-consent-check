@@ -9,7 +9,7 @@ description = "Check MII Kerndatensatz Consent (FHIR R4) resources: IG rules, of
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
-license-files = ["LICENSE", "genomde_consent_check/data/mii-consent-2025.0.1/NOTICE.md"]
+license-files = ["LICENSE", "genomde_consent_check/data/mii-consent-2025.0.1/NOTICE.md", "genomde_consent_check/data/mii-consent-2026.0.0/NOTICE.md"]
 authors = [{ name = "Oliver Kohlbacher" }]
 keywords = ["FHIR", "MII", "Kerndatensatz", "consent", "validation", "medical informatics"]
 classifiers = [
@@ -38,4 +38,4 @@ packages = ["genomde_consent_check"]
 version = { attr = "genomde_consent_check.__version__" }
 
 [tool.setuptools.package-data]
-genomde_consent_check = ["data/mii-consent-2025.0.1/*.json", "data/mii-consent-2025.0.1/*.md", "data/mii-consent-2025.0.1/examples/*.json"]
+genomde_consent_check = ["data/*/*.json", "data/*/*.md", "data/*/examples/*.json"]
